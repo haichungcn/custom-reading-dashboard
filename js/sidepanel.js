@@ -11,17 +11,25 @@
 import {
   addBookmark,
   addObjective,
+  addSubObjective,
   addTodo,
+  computeObjectiveProgress,
   extractDomain,
   loadState,
+  promoteTodoToObjective,
   removeBookmark,
   removeObjective,
+  removeSubObjective,
   removeTodo,
   sanitizeHttpUrl,
+  setObjectiveProgressMode,
   subscribe,
   toggleObjective,
+  toggleSubObjective,
   toggleTodo,
-  updateBookmarkStatus
+  updateBookmarkStatus,
+  updateObjectiveProgress,
+  updateSubObjectiveProgress
 } from './store.js';
 
 import {
@@ -31,6 +39,7 @@ import {
 } from './wellness.js';
 
 const selectedTags = new Set();
+const expandedSpObjectiveIds = new Set();
 let activeTabInfo = {
   url: null,
   title: 'No active web tab',
@@ -180,7 +189,7 @@ function renderMoodAndWellness(state) {
 }
 
 /**
- * Render Today's Objectives ("The Big 3").
+ * Render Today's Objectives ("The Big 3") with progress % and sub-objectives.
  * @param {any} state
  */
 function renderObjectives(state) {
@@ -190,9 +199,12 @@ function renderObjectives(state) {
 
   const objectives = state.objectives || [];
   const doneCount = objectives.filter((obj) => obj.completed).length;
+  const avgProgress = objectives.length > 0
+    ? Math.round(objectives.reduce((sum, obj) => sum + computeObjectiveProgress(obj), 0) / objectives.length)
+    : 0;
 
   if (badgeEl) {
-    badgeEl.textContent = `${doneCount}/${objectives.length} · ${objectives.length} of 3`;
+    badgeEl.textContent = `${avgProgress}% · ${doneCount}/${objectives.length}`;
   }
 
   if (objectives.length === 0) {
@@ -205,13 +217,32 @@ function renderObjectives(state) {
 
   const fragment = document.createDocumentFragment();
   objectives.forEach((obj, index) => {
+    const progress = computeObjectiveProgress(obj);
+    const subObjectives = Array.isArray(obj.subObjectives) ? obj.subObjectives : [];
+    const hasSubs = subObjectives.length > 0;
+    const isAutoMode = hasSubs && obj.progressMode !== 'manual';
+    const isExpanded = expandedSpObjectiveIds.has(obj.id);
+    const doneSubsCount = subObjectives.filter((s) => s.completed).length;
+
+    const toggleExpanded = () => {
+      if (expandedSpObjectiveIds.has(obj.id)) {
+        expandedSpObjectiveIds.delete(obj.id);
+      } else {
+        expandedSpObjectiveIds.add(obj.id);
+      }
+      renderObjectives(state);
+    };
+
     const li = document.createElement('li');
-    li.className = obj.completed
-      ? 'objective-item is-completed is-interactive-row'
-      : 'objective-item is-interactive-row';
+    li.className = [
+      'objective-item',
+      'is-interactive-row',
+      obj.completed ? 'is-completed' : '',
+      isExpanded ? 'is-expanded' : ''
+    ].filter(Boolean).join(' ');
     li.addEventListener('click', (event) => {
       if (event.target instanceof Element && event.target.closest('a, button, input')) return;
-      openSidePanelContext('🎯 Objective', obj.title, obj.context, obj.keyPoints, obj.sources);
+      toggleExpanded();
     });
 
     const circleBtn = document.createElement('button');
@@ -219,7 +250,7 @@ function renderObjectives(state) {
     circleBtn.className = 'objective-circle';
     circleBtn.textContent = obj.completed ? '✓' : String(index + 1);
     circleBtn.setAttribute('aria-pressed', String(obj.completed));
-    circleBtn.setAttribute('aria-label', obj.completed ? `Mark "${obj.title}" incomplete` : `Complete "${obj.title}"`);
+    circleBtn.setAttribute('aria-label', obj.completed ? `Mark "${obj.title}" incomplete` : `Tick "${obj.title}" as finished`);
     circleBtn.addEventListener('click', async (event) => {
       event.stopPropagation();
       await toggleObjective(obj.id);
@@ -233,35 +264,202 @@ function renderObjectives(state) {
     titleEl.textContent = obj.title;
     content.appendChild(titleEl);
 
-    if (obj.context) {
+    if (obj.context && isExpanded) {
       const snippet = document.createElement('p');
       snippet.className = 'item-context-snippet';
       snippet.textContent = obj.context;
       content.appendChild(snippet);
     }
 
-    const meta = document.createElement('div');
-    meta.className = 'objective-meta';
-    const primaryUrl = obj.url || obj.sources?.[0]?.url || null;
-    if (primaryUrl) {
-      const link = createSafeExternalLink(
-        primaryUrl,
-        `↗ ${obj.urlLabel || extractDomain(primaryUrl) || 'Open'}`,
-        'link-pill',
-        `Open ${obj.title} in a new tab`
-      );
-      if (link) meta.appendChild(link);
+    const progressRow = document.createElement('div');
+    progressRow.className = 'objective-progress-row';
+
+    const track = document.createElement('div');
+    track.className = 'objective-progress-track';
+    track.setAttribute('aria-hidden', 'true');
+    const fill = document.createElement('div');
+    fill.className = 'objective-progress-fill';
+    fill.style.width = `${progress}%`;
+    track.appendChild(fill);
+
+    if (!isExpanded) {
+      const summaryLabel = document.createElement('span');
+      summaryLabel.className = 'objective-progress-summary';
+      summaryLabel.textContent = hasSubs
+        ? `${progress}% · ${doneSubsCount}/${subObjectives.length}`
+        : `${progress}%`;
+      progressRow.append(track, summaryLabel);
+      content.appendChild(progressRow);
+
+      const primaryUrl = obj.url || obj.sources?.[0]?.url || null;
+      if (primaryUrl) {
+        const meta = document.createElement('div');
+        meta.className = 'objective-meta';
+        const link = createSafeExternalLink(
+          primaryUrl,
+          `↗ ${obj.urlLabel || extractDomain(primaryUrl) || 'Open'}`,
+          'link-pill',
+          `Open ${obj.title} in a new tab`
+        );
+        if (link) {
+          meta.appendChild(link);
+          content.appendChild(meta);
+        }
+      }
+    } else {
+      const pctWrap = document.createElement('label');
+      pctWrap.className = 'objective-pct-wrap';
+      const pctInput = document.createElement('input');
+      pctInput.type = 'number';
+      pctInput.min = '0';
+      pctInput.max = '100';
+      pctInput.step = '5';
+      pctInput.value = String(progress);
+      pctInput.className = 'objective-progress-input';
+      pctInput.setAttribute('aria-label', `Progress percentage for "${obj.title}"`);
+      pctInput.addEventListener('change', async (event) => {
+        event.stopPropagation();
+        const val = Number(pctInput.value);
+        if (Number.isFinite(val)) {
+          await updateObjectiveProgress(obj.id, val, hasSubs ? { mode: 'manual' } : {});
+        }
+      });
+      const pctSuffix = document.createElement('span');
+      pctSuffix.className = 'objective-pct-suffix';
+      pctSuffix.textContent = '%';
+      pctWrap.append(pctInput, pctSuffix);
+
+      progressRow.append(track, pctWrap);
+      if (hasSubs && !isAutoMode) {
+        const calcBtn = document.createElement('button');
+        calcBtn.type = 'button';
+        calcBtn.className = 'objective-mode-pill is-manual';
+        calcBtn.textContent = '↻ Calc';
+        calcBtn.addEventListener('click', async (event) => {
+          event.stopPropagation();
+          await setObjectiveProgressMode(obj.id, 'auto');
+        });
+        progressRow.appendChild(calcBtn);
+      }
+      content.appendChild(progressRow);
+
+      const subSection = document.createElement('div');
+      subSection.className = 'subobjective-section';
+
+      if (hasSubs) {
+        const subList = document.createElement('ul');
+        subList.className = 'subobjective-list';
+        for (const sub of subObjectives) {
+          const subLi = document.createElement('li');
+          subLi.className = sub.completed ? 'subobjective-item is-completed' : 'subobjective-item';
+
+          const subCheck = document.createElement('input');
+          subCheck.type = 'checkbox';
+          subCheck.className = 'subobjective-check';
+          subCheck.checked = Boolean(sub.completed);
+          subCheck.setAttribute('aria-label', `Tick sub-objective "${sub.title}"`);
+          subCheck.addEventListener('change', async (event) => {
+            event.stopPropagation();
+            await toggleSubObjective(obj.id, sub.id);
+          });
+
+          const subTitle = document.createElement('span');
+          subTitle.className = 'subobjective-title';
+          subTitle.textContent = sub.title;
+
+          const subPctWrap = document.createElement('label');
+          subPctWrap.className = 'subobjective-pct-wrap';
+          const subPctInput = document.createElement('input');
+          subPctInput.type = 'number';
+          subPctInput.min = '0';
+          subPctInput.max = '100';
+          subPctInput.step = '5';
+          subPctInput.value = String(sub.completed ? 100 : (sub.progress ?? 0));
+          subPctInput.className = 'subobjective-pct-input';
+          subPctInput.setAttribute('aria-label', `Percentage for sub-objective "${sub.title}"`);
+          subPctInput.addEventListener('change', async (event) => {
+            event.stopPropagation();
+            const v = Number(subPctInput.value);
+            if (Number.isFinite(v)) {
+              await updateSubObjectiveProgress(obj.id, sub.id, v);
+            }
+          });
+          const subPctUnit = document.createElement('span');
+          subPctUnit.className = 'objective-pct-suffix';
+          subPctUnit.textContent = '%';
+          subPctWrap.append(subPctInput, subPctUnit);
+
+          const subRemoveBtn = document.createElement('button');
+          subRemoveBtn.type = 'button';
+          subRemoveBtn.className = 'btn-remove btn-remove-xs';
+          subRemoveBtn.textContent = '×';
+          subRemoveBtn.setAttribute('aria-label', `Remove sub-objective "${sub.title}"`);
+          subRemoveBtn.addEventListener('click', async (event) => {
+            event.stopPropagation();
+            await removeSubObjective(obj.id, sub.id);
+          });
+
+          subLi.append(subCheck, subTitle, subPctWrap, subRemoveBtn);
+          subList.appendChild(subLi);
+        }
+        subSection.appendChild(subList);
+      }
+
+      const subForm = document.createElement('form');
+      subForm.className = 'subobjective-add-form';
+      const subInput = document.createElement('input');
+      subInput.type = 'text';
+      subInput.className = 'quick-input subobjective-add-input';
+      subInput.placeholder = '+ Add sub-objective...';
+      const subAddBtn = document.createElement('button');
+      subAddBtn.type = 'submit';
+      subAddBtn.className = 'btn btn-calm btn-sm';
+      subAddBtn.textContent = 'Add';
+      subForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const raw = subInput.value.trim();
+        if (!raw) return;
+        await addSubObjective(obj.id, raw);
+        subInput.value = '';
+      });
+      subForm.append(subInput, subAddBtn);
+      subSection.appendChild(subForm);
+      content.appendChild(subSection);
+
+      const meta = document.createElement('div');
+      meta.className = 'objective-meta';
+      const primaryUrl = obj.url || obj.sources?.[0]?.url || null;
+      if (primaryUrl) {
+        const link = createSafeExternalLink(
+          primaryUrl,
+          `↗ ${obj.urlLabel || extractDomain(primaryUrl) || 'Open'}`,
+          'link-pill',
+          `Open ${obj.title} in a new tab`
+        );
+        if (link) meta.appendChild(link);
+      }
+      const ctxBtn = document.createElement('button');
+      ctxBtn.type = 'button';
+      ctxBtn.className = 'context-pill';
+      ctxBtn.textContent = '📖 Context';
+      ctxBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openSidePanelContext('🎯 Objective', obj.title, obj.context, obj.keyPoints, obj.sources);
+      });
+      meta.appendChild(ctxBtn);
+
+      const collapseBtn = document.createElement('button');
+      collapseBtn.type = 'button';
+      collapseBtn.className = 'context-pill';
+      collapseBtn.textContent = '▴ Collapse';
+      collapseBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        toggleExpanded();
+      });
+      meta.appendChild(collapseBtn);
+      content.appendChild(meta);
     }
-    const ctxBtn = document.createElement('button');
-    ctxBtn.type = 'button';
-    ctxBtn.className = 'context-pill';
-    ctxBtn.textContent = '📖 Context';
-    ctxBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      openSidePanelContext('🎯 Objective', obj.title, obj.context, obj.keyPoints, obj.sources);
-    });
-    meta.appendChild(ctxBtn);
-    content.appendChild(meta);
 
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
@@ -270,6 +468,7 @@ function renderObjectives(state) {
     removeBtn.setAttribute('aria-label', `Remove objective "${obj.title}"`);
     removeBtn.addEventListener('click', async (event) => {
       event.stopPropagation();
+      expandedSpObjectiveIds.delete(obj.id);
       await removeObjective(obj.id);
       showToast('Objective removed');
     });
@@ -372,6 +571,19 @@ function renderTodos(state) {
       openSidePanelContext('✅ Tactical TODO', todo.text, todo.context, todo.keyPoints, todo.sources);
     });
     meta.appendChild(ctxBtn);
+
+    const promoteObjBtn = document.createElement('button');
+    promoteObjBtn.type = 'button';
+    promoteObjBtn.className = 'context-pill';
+    promoteObjBtn.textContent = '🎯 → Objective';
+    promoteObjBtn.title = 'Move to Daily Objectives';
+    promoteObjBtn.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      const created = await promoteTodoToObjective(todo.id);
+      if (created) showToast('Moved to Daily Objectives');
+    });
+    meta.appendChild(promoteObjBtn);
+
     content.appendChild(meta);
 
     const removeBtn = document.createElement('button');

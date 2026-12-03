@@ -749,6 +749,10 @@ export function createDefaultState(now = new Date()) {
       rssCollapsed: false,
       slackExpanded: false,
       slackPanelCollapsed: false,
+      bookmarkFilter: 'all',
+      rssSourceFilter: 'all',
+      mobileTab: 'focus',
+      widgetStoreFilter: 'all',
       breaksToday: 0,
       lastBreakAt: null,
       promptIndex: 0,
@@ -766,6 +770,11 @@ export function createDefaultState(now = new Date()) {
       pomodoro: {
         workMins: 25,
         breakMins: 5,
+        activeMode: 'focus',
+        activeMins: 25,
+        remainingSec: 25 * 60,
+        running: false,
+        targetEndAt: null,
         completedSessions: 0,
         updatedAt: SEED_TIMESTAMP
       },
@@ -822,6 +831,82 @@ export function createDefaultState(now = new Date()) {
 }
 
 /**
+ * Clamp a numeric progress percentage to an integer in [0, 100].
+ * @param {unknown} value
+ * @returns {number}
+ */
+function clampProgress(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+/**
+ * Normalize a sub-objective entry on a Daily Objective.
+ * @param {any} sub
+ * @returns {{ id: string, title: string, completed: boolean, progress: number } | null}
+ */
+function normalizeSubObjective(sub) {
+  if (!sub || typeof sub !== 'object') return null;
+  const title = typeof sub.title === 'string' ? sub.title.trim() : '';
+  if (!title) return null;
+  const id = typeof sub.id === 'string' && sub.id.trim() ? sub.id.trim() : generateId('sub');
+  const rawCompleted = Boolean(sub.completed);
+  const hasNumericProgress = sub.progress !== undefined && sub.progress !== null && Number.isFinite(Number(sub.progress));
+  const progress = rawCompleted
+    ? 100
+    : (hasNumericProgress ? clampProgress(sub.progress) : 0);
+  const completed = rawCompleted || progress >= 100;
+  return {
+    id,
+    title,
+    completed,
+    progress: completed ? 100 : progress
+  };
+}
+
+/**
+ * Compute an objective's effective percentage (0-100) from sub-objectives or manual progress.
+ * @param {any} objective
+ * @returns {number}
+ */
+export function computeObjectiveProgress(objective) {
+  if (!objective || typeof objective !== 'object') return 0;
+  const subs = Array.isArray(objective.subObjectives) ? objective.subObjectives : [];
+  if (subs.length > 0 && objective.progressMode !== 'manual') {
+    const sum = subs.reduce((acc, sub) => {
+      const p = sub?.completed ? 100 : clampProgress(sub?.progress);
+      return acc + p;
+    }, 0);
+    return Math.round(sum / subs.length);
+  }
+  if (objective.completed && (objective.progress === undefined || objective.progress === null)) {
+    return 100;
+  }
+  return clampProgress(objective.progress);
+}
+
+/**
+ * Keep an objective's `progress`, `completed`, and `progressMode` mutually consistent.
+ * @param {any} target
+ * @returns {any}
+ */
+function reconcileObjectiveState(target) {
+  const subs = Array.isArray(target.subObjectives) ? target.subObjectives : [];
+  const mode = target.progressMode === 'manual' ? 'manual' : 'auto';
+  target.progressMode = mode;
+
+  if (subs.length > 0 && mode === 'auto') {
+    target.progress = computeObjectiveProgress({ subObjectives: subs, progressMode: 'auto' });
+    target.completed = target.progress >= 100;
+  } else {
+    target.progress = clampProgress(target.progress);
+    target.completed = target.progress >= 100;
+  }
+  return target;
+}
+
+/**
  * Normalize an arbitrary raw object into a valid GatewayState v1.
  * Sanitizes URLs and fills missing fields cleanly without mutating the input.
  * @param {any} raw
@@ -846,7 +931,15 @@ function normalizeState(raw) {
     const context = typeof item.context === 'string' ? item.context.trim() : '';
     const keyPoints = normalizeKeyPoints(item.keyPoints);
     const sources = normalizeSourcesList(item.sources, url, urlLabel, true);
-    return {
+    const subObjectives = Array.isArray(item.subObjectives)
+      ? item.subObjectives.map(normalizeSubObjective).filter(Boolean)
+      : [];
+    const progressMode = item.progressMode === 'manual' ? 'manual' : 'auto';
+    const hasNumericProgress = item.progress !== undefined && item.progress !== null && Number.isFinite(Number(item.progress));
+    const initialProgress = hasNumericProgress
+      ? clampProgress(item.progress)
+      : (item.completed ? 100 : 0);
+    const normalized = reconcileObjectiveState({
       id: item.id,
       title,
       url,
@@ -855,9 +948,13 @@ function normalizeState(raw) {
       keyPoints,
       sources,
       completed: Boolean(item.completed),
+      progress: initialProgress,
+      progressMode,
+      subObjectives,
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : nowIso,
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : (typeof item.createdAt === 'string' ? item.createdAt : nowIso)
-    };
+    });
+    return normalized;
   };
 
   const normalizeTodo = (item) => {
@@ -1012,6 +1109,8 @@ function normalizeState(raw) {
 
   const validMoods = new Set(['auto', 'morning', 'deep-work', 'evening']);
   const validSchemes = new Set(['auto', 'light', 'dark']);
+  const validMobileTabs = new Set(['focus', 'digest', 'queue', 'feed']);
+  const validWidgetStoreFilters = new Set(['all', 'active', 'available', 'core', 'utility', 'wellness']);
   const validSyncStatuses = new Set(['local-only', 'synced', 'syncing', 'error']);
 
   const rawWellness = raw.wellness && typeof raw.wellness === 'object' ? raw.wellness : {};
@@ -1093,6 +1192,16 @@ function normalizeState(raw) {
       rssCollapsed: Boolean(rawWellness.rssCollapsed),
       slackExpanded: Boolean(rawWellness.slackExpanded),
       slackPanelCollapsed: Boolean(rawWellness.slackPanelCollapsed),
+      bookmarkFilter: typeof rawWellness.bookmarkFilter === 'string' && rawWellness.bookmarkFilter.trim()
+        ? rawWellness.bookmarkFilter.trim()
+        : 'all',
+      rssSourceFilter: typeof rawWellness.rssSourceFilter === 'string' && rawWellness.rssSourceFilter.trim()
+        ? rawWellness.rssSourceFilter.trim()
+        : 'all',
+      mobileTab: validMobileTabs.has(rawWellness.mobileTab) ? rawWellness.mobileTab : 'focus',
+      widgetStoreFilter: validWidgetStoreFilters.has(rawWellness.widgetStoreFilter)
+        ? rawWellness.widgetStoreFilter
+        : 'all',
       breaksToday: Number.isFinite(rawWellness.breaksToday) && rawWellness.breaksToday >= 0
         ? Math.floor(rawWellness.breaksToday)
         : 0,
@@ -1243,13 +1352,31 @@ function normalizeWidgetsBlock(rawWidgets, defaultWidgets, nowIso) {
   };
 
   const rawPomo = rw.pomodoro && typeof rw.pomodoro === 'object' ? rw.pomodoro : {};
+  const pomoWorkMins = Number.isFinite(Number(rawPomo.workMins)) && Number(rawPomo.workMins) >= 1
+    ? Math.min(120, Math.round(Number(rawPomo.workMins)))
+    : defaultWidgets.pomodoro.workMins;
+  const pomoBreakMins = Number.isFinite(Number(rawPomo.breakMins)) && Number(rawPomo.breakMins) >= 1
+    ? Math.min(60, Math.round(Number(rawPomo.breakMins)))
+    : defaultWidgets.pomodoro.breakMins;
+  const pomoActiveMode = rawPomo.activeMode === 'break' ? 'break' : 'focus';
+  const pomoActiveMins = Number.isFinite(Number(rawPomo.activeMins)) && Number(rawPomo.activeMins) >= 1
+    ? Math.min(120, Math.round(Number(rawPomo.activeMins)))
+    : (pomoActiveMode === 'break' ? pomoBreakMins : pomoWorkMins);
+  const pomoRemainingSec = Number.isFinite(Number(rawPomo.remainingSec)) && Number(rawPomo.remainingSec) >= 0
+    ? Math.min(7200, Math.floor(Number(rawPomo.remainingSec)))
+    : pomoActiveMins * 60;
+  const pomoTargetEndAt = typeof rawPomo.targetEndAt === 'string' && !Number.isNaN(Date.parse(rawPomo.targetEndAt))
+    ? rawPomo.targetEndAt
+    : null;
+  const pomoRunning = Boolean(rawPomo.running && pomoTargetEndAt);
   const pomodoro = {
-    workMins: Number.isFinite(Number(rawPomo.workMins)) && Number(rawPomo.workMins) >= 1
-      ? Math.min(120, Math.round(Number(rawPomo.workMins)))
-      : defaultWidgets.pomodoro.workMins,
-    breakMins: Number.isFinite(Number(rawPomo.breakMins)) && Number(rawPomo.breakMins) >= 1
-      ? Math.min(60, Math.round(Number(rawPomo.breakMins)))
-      : defaultWidgets.pomodoro.breakMins,
+    workMins: pomoWorkMins,
+    breakMins: pomoBreakMins,
+    activeMode: pomoActiveMode,
+    activeMins: pomoActiveMins,
+    remainingSec: pomoRemainingSec,
+    running: pomoRunning,
+    targetEndAt: pomoRunning ? pomoTargetEndAt : null,
     completedSessions: Number.isFinite(Number(rawPomo.completedSessions)) && Number(rawPomo.completedSessions) >= 0
       ? Math.floor(Number(rawPomo.completedSessions))
       : 0,
@@ -1985,7 +2112,7 @@ function buildBookmarkItem(input, nowIso) {
 
 /**
  * Add a daily strategic objective.
- * @param {string | { title: string, url?: string | null, urlLabel?: string | null, context?: string, keyPoints?: string[], sources?: any[] }} rawInput
+ * @param {string | { title: string, url?: string | null, urlLabel?: string | null, context?: string, keyPoints?: string[], sources?: any[], progress?: number, progressMode?: 'auto'|'manual', subObjectives?: any[] }} rawInput
  */
 export async function addObjective(rawInput) {
   return await runSerialized(async () => {
@@ -1998,6 +2125,9 @@ export async function addObjective(rawInput) {
     let context = '';
     let keyPoints = [];
     let rawSources = [];
+    let subObjectives = [];
+    let progressMode = 'auto';
+    let progress = 0;
 
     if (typeof rawInput === 'string') {
       const parsed = parseQuickInput(rawInput);
@@ -2022,12 +2152,22 @@ export async function addObjective(rawInput) {
       context = typeof rawInput.context === 'string' ? rawInput.context.trim() : '';
       keyPoints = normalizeKeyPoints(rawInput.keyPoints);
       rawSources = Array.isArray(rawInput.sources) ? rawInput.sources : [];
+      subObjectives = Array.isArray(rawInput.subObjectives)
+        ? rawInput.subObjectives.map(normalizeSubObjective).filter(Boolean)
+        : [];
+      progressMode = rawInput.progressMode === 'manual' ? 'manual' : 'auto';
+      if (subObjectives.length > 0 && progressMode !== 'manual') {
+        progress = computeObjectiveProgress({ subObjectives, progressMode });
+      } else if (rawInput.progress !== undefined && rawInput.progress !== null) {
+        progress = clampProgress(rawInput.progress);
+      }
     }
 
     if (!title) {
       throw new Error('Objective title is required');
     }
 
+    const completed = progress >= 100;
     const item = {
       id: generateId('obj'),
       title,
@@ -2036,7 +2176,10 @@ export async function addObjective(rawInput) {
       context,
       keyPoints,
       sources: normalizeSourcesList(rawSources, url, urlLabel, true),
-      completed: false,
+      completed,
+      progress: completed ? 100 : progress,
+      progressMode,
+      subObjectives,
       createdAt: nowIso,
       updatedAt: nowIso
     };
@@ -2053,7 +2196,17 @@ export async function toggleObjective(id) {
     const nowIso = new Date().toISOString();
     const target = state.objectives.find((item) => item.id === id);
     if (!target) return state;
-    target.completed = !target.completed;
+
+    const nextCompleted = !target.completed;
+    if (Array.isArray(target.subObjectives) && target.subObjectives.length > 0 && target.progressMode !== 'manual') {
+      for (const sub of target.subObjectives) {
+        sub.completed = nextCompleted;
+        sub.progress = nextCompleted ? 100 : 0;
+      }
+    } else {
+      target.progress = nextCompleted ? 100 : 0;
+    }
+    reconcileObjectiveState(target);
     target.updatedAt = nowIso;
     return await saveState(state);
   });
@@ -2092,7 +2245,201 @@ export async function updateObjective(id, patch) {
       const candidateSources = patch.sources !== undefined ? patch.sources : target.sources;
       target.sources = normalizeSourcesList(candidateSources, target.url, target.urlLabel, true);
     }
+    if (patch.subObjectives !== undefined) {
+      target.subObjectives = Array.isArray(patch.subObjectives)
+        ? patch.subObjectives.map(normalizeSubObjective).filter(Boolean)
+        : [];
+    }
+    if (patch.progressMode === 'auto' || patch.progressMode === 'manual') {
+      target.progressMode = patch.progressMode;
+    }
+    if (patch.progress !== undefined) {
+      target.progress = clampProgress(patch.progress);
+      target.completed = target.progress >= 100;
+    } else if (patch.subObjectives !== undefined && target.subObjectives.length > 0 && target.progressMode !== 'manual') {
+      target.progress = computeObjectiveProgress(target);
+      target.completed = target.progress >= 100;
+    }
 
+    target.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Update an objective's progress percentage (0-100). Automatically marks finished at 100%.
+ * @param {string} id
+ * @param {number} progress
+ * @param {{ mode?: 'auto' | 'manual' }} [options]
+ */
+export async function updateObjectiveProgress(id, progress, options = {}) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const target = state.objectives.find((item) => item.id === id);
+    if (!target) return state;
+
+    if (options.mode === 'auto' || options.mode === 'manual') {
+      target.progressMode = options.mode;
+    }
+    target.progress = clampProgress(progress);
+    reconcileObjectiveState(target);
+    target.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Switch an objective's progress calculation mode ('auto' from sub-objectives vs 'manual').
+ * @param {string} id
+ * @param {'auto' | 'manual'} mode
+ */
+export async function setObjectiveProgressMode(id, mode) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const target = state.objectives.find((item) => item.id === id);
+    if (!target) return state;
+
+    target.progressMode = mode === 'manual' ? 'manual' : 'auto';
+    if (target.progressMode === 'auto' && Array.isArray(target.subObjectives) && target.subObjectives.length > 0) {
+      target.progress = computeObjectiveProgress(target);
+      target.completed = target.progress >= 100;
+    }
+    target.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Reorder daily objectives by moving an item from `fromIndex` to `toIndex`.
+ * @param {number} fromIndex
+ * @param {number} toIndex
+ */
+export async function reorderObjectives(fromIndex, toIndex) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const list = state.objectives;
+    if (
+      !Number.isInteger(fromIndex) ||
+      !Number.isInteger(toIndex) ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= list.length ||
+      toIndex >= list.length ||
+      fromIndex === toIndex
+    ) {
+      return state;
+    }
+    const [moved] = list.splice(fromIndex, 1);
+    list.splice(toIndex, 0, moved);
+    state.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Add a sub-objective to an existing daily objective and recalculate progress if in auto mode.
+ * @param {string} objectiveId
+ * @param {string | { title: string, progress?: number, completed?: boolean }} rawInput
+ */
+export async function addSubObjective(objectiveId, rawInput) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const target = state.objectives.find((item) => item.id === objectiveId);
+    if (!target) return state;
+
+    const payload = typeof rawInput === 'string' ? { title: rawInput } : rawInput;
+    const normalized = normalizeSubObjective(payload);
+    if (!normalized) {
+      throw new Error('Sub-objective title is required');
+    }
+
+    if (!Array.isArray(target.subObjectives)) {
+      target.subObjectives = [];
+    }
+    target.subObjectives.push(normalized);
+
+    if (target.progressMode !== 'manual') {
+      target.progress = computeObjectiveProgress(target);
+      target.completed = target.progress >= 100;
+    }
+    target.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Toggle a sub-objective's completion state (0% <-> 100%) and recalculate parent progress if auto.
+ * @param {string} objectiveId
+ * @param {string} subId
+ */
+export async function toggleSubObjective(objectiveId, subId) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const target = state.objectives.find((item) => item.id === objectiveId);
+    if (!target || !Array.isArray(target.subObjectives)) return state;
+
+    const sub = target.subObjectives.find((item) => item.id === subId);
+    if (!sub) return state;
+
+    sub.completed = !sub.completed;
+    sub.progress = sub.completed ? 100 : 0;
+
+    if (target.progressMode !== 'manual') {
+      target.progress = computeObjectiveProgress(target);
+      target.completed = target.progress >= 100;
+    }
+    target.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Update a sub-objective's percentage (0-100) and recalculate parent progress if auto.
+ * @param {string} objectiveId
+ * @param {string} subId
+ * @param {number} progress
+ */
+export async function updateSubObjectiveProgress(objectiveId, subId, progress) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const target = state.objectives.find((item) => item.id === objectiveId);
+    if (!target || !Array.isArray(target.subObjectives)) return state;
+
+    const sub = target.subObjectives.find((item) => item.id === subId);
+    if (!sub) return state;
+
+    const next = clampProgress(progress);
+    sub.progress = next;
+    sub.completed = next >= 100;
+
+    if (target.progressMode !== 'manual') {
+      target.progress = computeObjectiveProgress(target);
+      target.completed = target.progress >= 100;
+    }
+    target.updatedAt = new Date().toISOString();
+    return await saveState(state);
+  });
+}
+
+/**
+ * Remove a sub-objective from an objective and recalculate parent progress if auto.
+ * @param {string} objectiveId
+ * @param {string} subId
+ */
+export async function removeSubObjective(objectiveId, subId) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const target = state.objectives.find((item) => item.id === objectiveId);
+    if (!target || !Array.isArray(target.subObjectives)) return state;
+
+    const nextSubs = target.subObjectives.filter((item) => item.id !== subId);
+    if (nextSubs.length === target.subObjectives.length) return state;
+    target.subObjectives = nextSubs;
+
+    if (target.subObjectives.length === 0 && target.progressMode !== 'manual') {
+      target.progress = 0;
+    }
+    reconcileObjectiveState(target);
     target.updatedAt = new Date().toISOString();
     return await saveState(state);
   });
@@ -2376,6 +2723,48 @@ export async function removeSlackItem(id) {
       state.tombstones[id] = new Date().toISOString();
     }
     return await saveState(state);
+  });
+}
+
+export async function promoteTodoToObjective(todoId) {
+  return await runSerialized(async () => {
+    const state = await loadState();
+    const todo = state.todos.find((item) => item.id === todoId);
+    if (!todo) return null;
+
+    const nowIso = new Date().toISOString();
+    const url = sanitizeHttpUrl(todo.sourceUrl || todo.sources?.[0]?.url || null, true);
+    const urlLabel = url
+      ? (typeof todo.sourceLabel === 'string' && todo.sourceLabel.trim()
+        ? todo.sourceLabel.trim()
+        : (extractDomain(url) || null))
+      : null;
+    const completed = Boolean(todo.completed);
+
+    const objective = {
+      id: generateId('obj'),
+      title: todo.text,
+      url,
+      urlLabel,
+      context: typeof todo.context === 'string' ? todo.context.trim() : '',
+      keyPoints: normalizeKeyPoints(todo.keyPoints),
+      sources: normalizeSourcesList(todo.sources || [], url, urlLabel, true),
+      completed,
+      progress: completed ? 100 : 0,
+      progressMode: 'auto',
+      subObjectives: [],
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+
+    state.objectives.push(objective);
+    state.todos = state.todos.filter((item) => item.id !== todoId);
+    if (typeof todoId === 'string' && todoId) {
+      state.tombstones[todoId] = nowIso;
+    }
+
+    await saveState(state);
+    return cloneValue(objective);
   });
 }
 
@@ -2755,6 +3144,8 @@ export async function updatePreferences(patch) {
 
     const validMoods = new Set(['auto', 'morning', 'deep-work', 'evening']);
     const validSchemes = new Set(['auto', 'light', 'dark']);
+    const validMobileTabs = new Set(['focus', 'digest', 'queue', 'feed']);
+    const validWidgetStoreFilters = new Set(['all', 'active', 'available', 'core', 'utility', 'wellness']);
 
     if (validMoods.has(patch.moodOverride)) state.wellness.moodOverride = patch.moodOverride;
     if (validSchemes.has(patch.colorScheme)) state.wellness.colorScheme = patch.colorScheme;
@@ -2762,6 +3153,16 @@ export async function updatePreferences(patch) {
     if (typeof patch.rssCollapsed === 'boolean') state.wellness.rssCollapsed = patch.rssCollapsed;
     if (typeof patch.slackExpanded === 'boolean') state.wellness.slackExpanded = patch.slackExpanded;
     if (typeof patch.slackPanelCollapsed === 'boolean') state.wellness.slackPanelCollapsed = patch.slackPanelCollapsed;
+    if (typeof patch.bookmarkFilter === 'string' && patch.bookmarkFilter.trim()) {
+      state.wellness.bookmarkFilter = patch.bookmarkFilter.trim();
+    }
+    if (typeof patch.rssSourceFilter === 'string' && patch.rssSourceFilter.trim()) {
+      state.wellness.rssSourceFilter = patch.rssSourceFilter.trim();
+    }
+    if (validMobileTabs.has(patch.mobileTab)) state.wellness.mobileTab = patch.mobileTab;
+    if (validWidgetStoreFilters.has(patch.widgetStoreFilter)) {
+      state.wellness.widgetStoreFilter = patch.widgetStoreFilter;
+    }
     if (Number.isFinite(patch.breaksToday) && patch.breaksToday >= 0) {
       state.wellness.breaksToday = Math.floor(patch.breaksToday);
     }
@@ -3710,6 +4111,26 @@ export async function updatePomodoroSettings(patch) {
     }
     if (Number.isFinite(Number(patch.breakMins)) && Number(patch.breakMins) >= 1) {
       p.breakMins = Math.min(60, Math.round(Number(patch.breakMins)));
+    }
+    if (patch.activeMode === 'focus' || patch.activeMode === 'break') {
+      p.activeMode = patch.activeMode;
+    }
+    if (Number.isFinite(Number(patch.activeMins)) && Number(patch.activeMins) >= 1) {
+      p.activeMins = Math.min(120, Math.round(Number(patch.activeMins)));
+    }
+    if (Number.isFinite(Number(patch.remainingSec)) && Number(patch.remainingSec) >= 0) {
+      p.remainingSec = Math.min(7200, Math.floor(Number(patch.remainingSec)));
+    }
+    if (typeof patch.running === 'boolean') {
+      p.running = patch.running;
+    }
+    if (patch.targetEndAt === null) {
+      p.targetEndAt = null;
+    } else if (typeof patch.targetEndAt === 'string' && !Number.isNaN(Date.parse(patch.targetEndAt))) {
+      p.targetEndAt = patch.targetEndAt;
+    }
+    if (!p.running) {
+      p.targetEndAt = null;
     }
     if (Number.isFinite(Number(patch.completedSessions)) && Number(patch.completedSessions) >= 0) {
       p.completedSessions = Math.floor(Number(patch.completedSessions));
