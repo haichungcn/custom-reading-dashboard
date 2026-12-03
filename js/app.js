@@ -17,12 +17,14 @@ import {
   addObjective,
   addRssSource,
   addSlackItem,
+  addSubObjective,
   addTodo,
   addWidgetToLayout,
   addWorldClock,
   applyRssPresetPack,
   applyStarterPreset,
   clearCompletedTodos,
+  computeObjectiveProgress,
   dismissRssArticle,
   exportCleanStateJson,
   exportRssSourcesOpml,
@@ -40,6 +42,7 @@ import {
   promoteBookmarkToTodo,
   promoteSlackToBookmark,
   promoteSlackToTodo,
+  promoteTodoToObjective,
   removeBookmark,
   removeCustomBackgroundImage,
   removeHabitItem,
@@ -47,14 +50,17 @@ import {
   removeObjective,
   removeRssSource,
   removeSlackItem,
+  removeSubObjective,
   removeTodo,
   removeWidgetFromLayout,
   removeWorldClock,
+  reorderObjectives,
   resetDashboardLayout,
   rolloverDay,
   sanitizeHttpUrl,
   saveSyncCredentials,
   setLayoutEditMode,
+  setObjectiveProgressMode,
   shuffleDailyBackground,
   subscribe,
   syncFromLocalBundle,
@@ -62,16 +68,19 @@ import {
   toggleHabitForDate,
   toggleObjective,
   toggleRssSource,
+  toggleSubObjective,
   toggleTodo,
   updateBackgroundSettings,
   updateBookmark,
   updateBookmarkStatus,
   updateDigestConfig,
   updateObjective,
+  updateObjectiveProgress,
   updatePomodoroSettings,
   updatePreferences,
   updateScratchpad,
   updateSlackItem,
+  updateSubObjectiveProgress,
   updateTodo,
   updateWeatherCache,
   updateWeatherSettings
@@ -144,6 +153,9 @@ let scratchpadSaveTimer = null;
 // Drag-and-Drop & Keyboard Grab state
 let dragSession = null;
 let keyboardGrabbedWidgetId = null;
+let objDragSession = null;
+let keyboardGrabbedObjectiveId = null;
+const expandedObjectiveIds = new Set();
 let lastAppliedBgUri = '';
 let onboardingPendingWeather = null;
 
@@ -403,7 +415,8 @@ function renderHeaderAndMood(state) {
 }
 
 /**
- * Render Daily Objectives ("The Big 3").
+ * Render Daily Objectives ("The Big 3") with drag-to-reorder, completion tick,
+ * inline percentage progress, and sub-objectives.
  * @param {any} state
  */
 function renderObjectives(state) {
@@ -416,9 +429,12 @@ function renderObjectives(state) {
   const objectives = state.objectives || [];
   const activeCount = objectives.filter((obj) => !obj.completed).length;
   const doneCount = objectives.length - activeCount;
+  const avgProgress = objectives.length > 0
+    ? Math.round(objectives.reduce((sum, obj) => sum + computeObjectiveProgress(obj), 0) / objectives.length)
+    : 0;
 
   if (badgeEl) {
-    badgeEl.textContent = `${doneCount}/${objectives.length} · ${objectives.length} of 3`;
+    badgeEl.textContent = `${avgProgress}% · ${doneCount}/${objectives.length}`;
   }
   if (hintEl) {
     hintEl.hidden = objectives.length < 3;
@@ -439,22 +455,54 @@ function renderObjectives(state) {
 
   const fragment = document.createDocumentFragment();
   objectives.forEach((obj, index) => {
+    const progress = computeObjectiveProgress(obj);
+    const subObjectives = Array.isArray(obj.subObjectives) ? obj.subObjectives : [];
+    const hasSubs = subObjectives.length > 0;
+    const isAutoMode = hasSubs && obj.progressMode !== 'manual';
+    const isExpanded = expandedObjectiveIds.has(obj.id);
+    const doneSubsCount = subObjectives.filter((s) => s.completed).length;
+
+    const toggleExpanded = () => {
+      if (expandedObjectiveIds.has(obj.id)) {
+        expandedObjectiveIds.delete(obj.id);
+      } else {
+        expandedObjectiveIds.add(obj.id);
+      }
+      renderObjectives(currentState || getStateSnapshot());
+    };
+
     const li = document.createElement('li');
-    li.className = obj.completed
-      ? 'objective-item is-completed is-interactive-row'
-      : 'objective-item is-interactive-row';
-    li.title = 'Click to view context, key takeaways & connected sources';
+    li.className = [
+      'objective-item',
+      'is-interactive-row',
+      obj.completed ? 'is-completed' : '',
+      isExpanded ? 'is-expanded' : ''
+    ].filter(Boolean).join(' ');
+    li.dataset.objectiveId = obj.id;
+    li.dataset.objectiveIndex = String(index);
+    li.title = isExpanded
+      ? 'Click to collapse progress & sub-objectives'
+      : 'Click to update progress, add sub-objectives, or view details';
     li.addEventListener('click', (event) => {
       if (isNestedInteractiveClick(event, li)) return;
-      openItemContextModal({ kind: 'objective', id: obj.id });
+      toggleExpanded();
     });
+
+    const dragHandle = document.createElement('button');
+    dragHandle.type = 'button';
+    dragHandle.className = 'objective-drag-handle';
+    dragHandle.textContent = '⠿';
+    dragHandle.setAttribute('aria-pressed', String(keyboardGrabbedObjectiveId === obj.id));
+    dragHandle.setAttribute('aria-label', `Drag or press Space to reorder "${obj.title}"`);
+    dragHandle.title = 'Drag to reorder · Space + Arrow keys';
 
     const circleBtn = document.createElement('button');
     circleBtn.type = 'button';
     circleBtn.className = 'objective-circle';
     circleBtn.textContent = obj.completed ? '✓' : String(index + 1);
-    circleBtn.setAttribute('aria-label', obj.completed ? `Mark "${obj.title}" incomplete` : `Complete "${obj.title}"`);
+    circleBtn.setAttribute('aria-label', obj.completed ? `Mark "${obj.title}" incomplete` : `Tick "${obj.title}" as finished`);
     circleBtn.setAttribute('aria-pressed', String(obj.completed));
+    circleBtn.title = obj.completed ? 'Completed · Click to reopen' : 'Tick as finished';
     circleBtn.addEventListener('click', async (event) => {
       event.stopPropagation();
       await toggleObjective(obj.id);
@@ -466,50 +514,278 @@ function renderObjectives(state) {
     const titleEl = document.createElement('span');
     titleEl.className = 'objective-title';
     titleEl.tabIndex = 0;
-    titleEl.title = 'Click to read context & sources · Double-click to quick-rename';
+    titleEl.setAttribute('aria-expanded', String(isExpanded));
     titleEl.textContent = obj.title;
     titleEl.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
-        openItemContextModal({ kind: 'objective', id: obj.id });
+        toggleExpanded();
       }
     });
 
     content.appendChild(titleEl);
 
-    if (obj.context) {
+    if (obj.context && isExpanded) {
       const snippetEl = document.createElement('p');
       snippetEl.className = 'item-context-snippet';
       snippetEl.textContent = obj.context;
       content.appendChild(snippetEl);
     }
 
-    const meta = document.createElement('div');
-    meta.className = 'objective-meta';
+    // Progress row: read-only summary when collapsed, interactive controls when expanded
+    const progressRow = document.createElement('div');
+    progressRow.className = 'objective-progress-row';
 
-    const primaryUrl = obj.url || obj.sources?.[0]?.url || null;
-    if (primaryUrl) {
-      const link = createSafeLink(
-        primaryUrl,
-        `↗ ${obj.urlLabel || extractDomain(primaryUrl) || 'Open Source'}`,
-        'link-pill'
-      );
-      if (link) {
-        meta.appendChild(link);
+    const track = document.createElement('div');
+    track.className = 'objective-progress-track';
+    track.setAttribute('aria-hidden', 'true');
+    const fill = document.createElement('div');
+    fill.className = 'objective-progress-fill';
+    fill.style.width = `${progress}%`;
+    track.appendChild(fill);
+
+    if (!isExpanded) {
+      const summaryLabel = document.createElement('span');
+      summaryLabel.className = 'objective-progress-summary';
+      summaryLabel.textContent = hasSubs
+        ? `${progress}% · ${doneSubsCount}/${subObjectives.length}`
+        : `${progress}%`;
+      progressRow.append(track, summaryLabel);
+      content.appendChild(progressRow);
+
+      const primaryUrl = obj.url || obj.sources?.[0]?.url || null;
+      if (primaryUrl) {
+        const meta = document.createElement('div');
+        meta.className = 'objective-meta';
+        const link = createSafeLink(
+          primaryUrl,
+          `↗ ${obj.urlLabel || extractDomain(primaryUrl) || 'Open Source'}`,
+          'link-pill'
+        );
+        if (link) {
+          meta.appendChild(link);
+          content.appendChild(meta);
+        }
       }
-    }
+    } else {
+      const slider = document.createElement('input');
+      slider.type = 'range';
+      slider.min = '0';
+      slider.max = '100';
+      slider.step = '5';
+      slider.value = String(progress);
+      slider.className = 'objective-progress-slider';
+      slider.setAttribute('aria-label', `Progress slider for "${obj.title}"`);
+      slider.title = 'Drag to update percentage';
 
-    const sourcesCount = Array.isArray(obj.sources) ? obj.sources.length : 0;
-    const ctxBtn = document.createElement('button');
-    ctxBtn.type = 'button';
-    ctxBtn.className = 'context-pill';
-    ctxBtn.textContent = sourcesCount > 1 ? `📖 Context · ${sourcesCount} sources` : '📖 Context & Sources';
-    ctxBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      openItemContextModal({ kind: 'objective', id: obj.id });
-    });
-    meta.appendChild(ctxBtn);
-    content.appendChild(meta);
+      const pctWrap = document.createElement('label');
+      pctWrap.className = 'objective-pct-wrap';
+      const pctInput = document.createElement('input');
+      pctInput.type = 'number';
+      pctInput.min = '0';
+      pctInput.max = '100';
+      pctInput.step = '1';
+      pctInput.value = String(progress);
+      pctInput.className = 'objective-progress-input';
+      pctInput.setAttribute('aria-label', `Progress percentage for "${obj.title}"`);
+      const pctSuffix = document.createElement('span');
+      pctSuffix.className = 'objective-pct-suffix';
+      pctSuffix.textContent = '%';
+      pctWrap.append(pctInput, pctSuffix);
+
+      slider.addEventListener('input', (event) => {
+        event.stopPropagation();
+        const val = Number(slider.value);
+        fill.style.width = `${val}%`;
+        pctInput.value = String(val);
+      });
+      slider.addEventListener('change', async (event) => {
+        event.stopPropagation();
+        await updateObjectiveProgress(obj.id, Number(slider.value));
+      });
+
+      const commitPctInput = async () => {
+        const val = Number(pctInput.value);
+        if (!Number.isFinite(val)) {
+          pctInput.value = String(progress);
+          return;
+        }
+        await updateObjectiveProgress(obj.id, val);
+      };
+      pctInput.addEventListener('change', async (event) => {
+        event.stopPropagation();
+        await commitPctInput();
+      });
+      pctInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          pctInput.blur();
+        }
+      });
+
+      progressRow.append(track, slider, pctWrap);
+
+      if (hasSubs) {
+        if (isAutoMode) {
+          const autoPill = document.createElement('span');
+          autoPill.className = 'objective-mode-pill';
+          autoPill.textContent = 'Auto';
+          autoPill.title = 'Calculated automatically from sub-objectives';
+          progressRow.appendChild(autoPill);
+        } else {
+          const calcBtn = document.createElement('button');
+          calcBtn.type = 'button';
+          calcBtn.className = 'objective-mode-pill is-manual';
+          calcBtn.textContent = '↻ Calc';
+          calcBtn.title = 'Manual override active — click to recalculate from sub-objectives';
+          calcBtn.addEventListener('click', async (event) => {
+            event.stopPropagation();
+            await setObjectiveProgressMode(obj.id, 'auto');
+          });
+          progressRow.appendChild(calcBtn);
+        }
+      }
+
+      content.appendChild(progressRow);
+
+      // Sub-objectives list & inline quick-add (expanded only)
+      const subSection = document.createElement('div');
+      subSection.className = 'subobjective-section';
+
+      if (hasSubs) {
+        const subList = document.createElement('ul');
+        subList.className = 'subobjective-list';
+
+        for (const sub of subObjectives) {
+          const subLi = document.createElement('li');
+          subLi.className = sub.completed ? 'subobjective-item is-completed' : 'subobjective-item';
+
+          const subCheck = document.createElement('input');
+          subCheck.type = 'checkbox';
+          subCheck.className = 'subobjective-check';
+          subCheck.checked = Boolean(sub.completed);
+          subCheck.setAttribute('aria-label', `Tick sub-objective "${sub.title}"`);
+          subCheck.addEventListener('change', async (event) => {
+            event.stopPropagation();
+            await toggleSubObjective(obj.id, sub.id);
+          });
+
+          const subTitle = document.createElement('span');
+          subTitle.className = 'subobjective-title';
+          subTitle.textContent = sub.title;
+
+          const subPctWrap = document.createElement('label');
+          subPctWrap.className = 'subobjective-pct-wrap';
+          const subPctInput = document.createElement('input');
+          subPctInput.type = 'number';
+          subPctInput.min = '0';
+          subPctInput.max = '100';
+          subPctInput.step = '5';
+          subPctInput.value = String(sub.completed ? 100 : (sub.progress ?? 0));
+          subPctInput.className = 'subobjective-pct-input';
+          subPctInput.setAttribute('aria-label', `Percentage for sub-objective "${sub.title}"`);
+          subPctInput.addEventListener('change', async (event) => {
+            event.stopPropagation();
+            const v = Number(subPctInput.value);
+            if (Number.isFinite(v)) {
+              await updateSubObjectiveProgress(obj.id, sub.id, v);
+            }
+          });
+          subPctInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              subPctInput.blur();
+            }
+          });
+          const subPctUnit = document.createElement('span');
+          subPctUnit.className = 'objective-pct-suffix';
+          subPctUnit.textContent = '%';
+          subPctWrap.append(subPctInput, subPctUnit);
+
+          const subRemoveBtn = document.createElement('button');
+          subRemoveBtn.type = 'button';
+          subRemoveBtn.className = 'btn-remove btn-remove-xs';
+          subRemoveBtn.textContent = '×';
+          subRemoveBtn.setAttribute('aria-label', `Remove sub-objective "${sub.title}"`);
+          subRemoveBtn.addEventListener('click', async (event) => {
+            event.stopPropagation();
+            await removeSubObjective(obj.id, sub.id);
+          });
+
+          subLi.append(subCheck, subTitle, subPctWrap, subRemoveBtn);
+          subList.appendChild(subLi);
+        }
+        subSection.appendChild(subList);
+      }
+
+      const subForm = document.createElement('form');
+      subForm.className = 'subobjective-add-form';
+      const subInput = document.createElement('input');
+      subInput.type = 'text';
+      subInput.className = 'quick-input subobjective-add-input';
+      subInput.placeholder = '+ Add sub-objective...';
+      subInput.setAttribute('aria-label', `Add sub-objective to "${obj.title}"`);
+
+      const subSubmitBtn = document.createElement('button');
+      subSubmitBtn.type = 'submit';
+      subSubmitBtn.className = 'btn btn-calm btn-sm';
+      subSubmitBtn.textContent = 'Add';
+
+      subForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const raw = subInput.value.trim();
+        if (!raw) return;
+        try {
+          await addSubObjective(obj.id, raw);
+          subInput.value = '';
+        } catch (err) {
+          showToast(err?.message || 'Unable to add sub-objective');
+        }
+      });
+
+      subForm.append(subInput, subSubmitBtn);
+      subSection.appendChild(subForm);
+      content.appendChild(subSection);
+
+      const meta = document.createElement('div');
+      meta.className = 'objective-meta';
+
+      const primaryUrl = obj.url || obj.sources?.[0]?.url || null;
+      if (primaryUrl) {
+        const link = createSafeLink(
+          primaryUrl,
+          `↗ ${obj.urlLabel || extractDomain(primaryUrl) || 'Open Source'}`,
+          'link-pill'
+        );
+        if (link) {
+          meta.appendChild(link);
+        }
+      }
+
+      const sourcesCount = Array.isArray(obj.sources) ? obj.sources.length : 0;
+      const ctxBtn = document.createElement('button');
+      ctxBtn.type = 'button';
+      ctxBtn.className = 'context-pill';
+      ctxBtn.textContent = sourcesCount > 1 ? `📖 Context · ${sourcesCount} sources` : '📖 Context & Sources';
+      ctxBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openItemContextModal({ kind: 'objective', id: obj.id });
+      });
+      meta.appendChild(ctxBtn);
+
+      const collapseBtn = document.createElement('button');
+      collapseBtn.type = 'button';
+      collapseBtn.className = 'context-pill';
+      collapseBtn.textContent = '▴ Collapse';
+      collapseBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        toggleExpanded();
+      });
+      meta.appendChild(collapseBtn);
+
+      content.appendChild(meta);
+    }
 
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
@@ -518,11 +794,12 @@ function renderObjectives(state) {
     removeBtn.setAttribute('aria-label', `Remove objective "${obj.title}"`);
     removeBtn.addEventListener('click', async (event) => {
       event.stopPropagation();
+      expandedObjectiveIds.delete(obj.id);
       await removeObjective(obj.id);
       showToast('Objective removed');
     });
 
-    li.append(circleBtn, content, removeBtn);
+    li.append(dragHandle, circleBtn, content, removeBtn);
     fragment.appendChild(li);
   });
 
@@ -627,6 +904,19 @@ function renderTodos(state) {
       openItemContextModal({ kind: 'todo', id: todo.id });
     });
     meta.appendChild(ctxBtn);
+
+    const promoteObjBtn = document.createElement('button');
+    promoteObjBtn.type = 'button';
+    promoteObjBtn.className = 'context-pill';
+    promoteObjBtn.textContent = '🎯 → Objective';
+    promoteObjBtn.title = 'Promote to Daily Objectives and remove from Tactical TODOs';
+    promoteObjBtn.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      const created = await promoteTodoToObjective(todo.id);
+      if (created) showToast('Moved to Daily Objectives');
+    });
+    meta.appendChild(promoteObjBtn);
+
     content.appendChild(meta);
 
     const removeBtn = document.createElement('button');
@@ -1688,6 +1978,21 @@ function renderItemContextModal(state) {
         if (created) showToast('Scheduled in Today\'s TODOs');
       });
       actFrag.appendChild(todoBtn);
+    }
+
+    if (data.kind === 'todo') {
+      const objBtn = document.createElement('button');
+      objBtn.type = 'button';
+      objBtn.className = 'btn btn-calm btn-sm';
+      objBtn.textContent = '🎯 Move to Daily Objectives';
+      objBtn.addEventListener('click', async () => {
+        const created = await promoteTodoToObjective(data.id);
+        if (created) {
+          byId('item-context-modal')?.close();
+          showToast('Moved to Daily Objectives');
+        }
+      });
+      actFrag.appendChild(objBtn);
     }
 
     if (data.editable) {
@@ -3813,8 +4118,9 @@ function bindEvents() {
     }
   });
 
-  // Pointer Drag-and-Drop & Keyboard Grab-Move-Drop Across All 4 Zones
+  // Pointer Drag-and-Drop & Keyboard Grab-Move-Drop Across All 4 Zones & Daily Objectives
   bindWidgetDragAndDrop();
+  bindObjectiveDragAndDrop();
 
   // Command Palette Input & Keyboard Navigation
   const cmdInput = byId('cmd-palette-input');
@@ -4629,6 +4935,181 @@ function bindWidgetDragAndDrop() {
       event.preventDefault();
       cleanupPointerDrag();
       showToast('Drag cancelled');
+    }
+  });
+}
+
+/**
+ * Bind accessible Pointer Drag-and-Drop & Keyboard Grab-Move-Drop for Daily Objectives.
+ * Uses event delegation on `#objective-list` so re-renders never leak listeners.
+ */
+function bindObjectiveDragAndDrop() {
+  const listEl = byId('objective-list');
+  if (!listEl) return;
+
+  const clearObjDropMarkers = () => {
+    listEl.removeAttribute('data-obj-drop');
+    listEl.style.removeProperty('--obj-drop-y');
+  };
+
+  const cleanupObjPointerDrag = () => {
+    if (!objDragSession) return;
+    const { itemEl } = objDragSession;
+    itemEl.classList.remove('is-grabbed-objective');
+    itemEl.style.removeProperty('translate');
+    itemEl.style.removeProperty('pointer-events');
+    clearObjDropMarkers();
+    objDragSession = null;
+  };
+
+  const computeObjDropTarget = (clientY, draggedId) => {
+    const items = Array.from(listEl.querySelectorAll('.objective-item[data-objective-id]'));
+    const siblings = items.filter((el) => el.getAttribute('data-objective-id') !== draggedId);
+    const listRect = listEl.getBoundingClientRect();
+
+    let insertIndex = siblings.length;
+    for (let i = 0; i < siblings.length; i += 1) {
+      const rect = siblings[i].getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        insertIndex = i;
+        break;
+      }
+    }
+
+    let markerY = 0;
+    if (siblings.length > 0) {
+      if (insertIndex === 0) {
+        markerY = siblings[0].getBoundingClientRect().top - listRect.top - 4;
+      } else if (insertIndex >= siblings.length) {
+        markerY = siblings[siblings.length - 1].getBoundingClientRect().bottom - listRect.top + 4;
+      } else {
+        const prevBottom = siblings[insertIndex - 1].getBoundingClientRect().bottom - listRect.top;
+        const nextTop = siblings[insertIndex].getBoundingClientRect().top - listRect.top;
+        markerY = (prevBottom + nextTop) / 2;
+      }
+    }
+
+    return { insertIndex, markerY };
+  };
+
+  listEl.addEventListener('pointerdown', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const handle = target.closest('.objective-drag-handle');
+    if (!(handle instanceof HTMLElement) || event.button !== 0 || objDragSession) return;
+
+    const itemEl = handle.closest('.objective-item[data-objective-id]');
+    if (!(itemEl instanceof HTMLElement)) return;
+    const objectiveId = itemEl.getAttribute('data-objective-id');
+    const fromIndex = Number(itemEl.getAttribute('data-objective-index'));
+    if (!objectiveId || !Number.isInteger(fromIndex)) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    handle.setPointerCapture(event.pointerId);
+    itemEl.classList.add('is-grabbed-objective');
+    itemEl.style.pointerEvents = 'none';
+
+    objDragSession = {
+      pointerId: event.pointerId,
+      objectiveId,
+      fromIndex,
+      handle,
+      itemEl,
+      startY: event.clientY,
+      lastInsertIndex: fromIndex
+    };
+  });
+
+  listEl.addEventListener('keydown', async (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const handle = target.closest('.objective-drag-handle');
+    if (!(handle instanceof HTMLElement)) return;
+
+    const itemEl = handle.closest('.objective-item[data-objective-id]');
+    if (!(itemEl instanceof HTMLElement)) return;
+    const objectiveId = itemEl.getAttribute('data-objective-id');
+    const fromIndex = Number(itemEl.getAttribute('data-objective-index'));
+    if (!objectiveId || !Number.isInteger(fromIndex)) return;
+
+    if (event.key === ' ' || event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (keyboardGrabbedObjectiveId === objectiveId) {
+        keyboardGrabbedObjectiveId = null;
+        handle.setAttribute('aria-pressed', 'false');
+        itemEl.classList.remove('is-grabbed-objective');
+        showToast('Objective dropped');
+      } else {
+        keyboardGrabbedObjectiveId = objectiveId;
+        handle.setAttribute('aria-pressed', 'true');
+        itemEl.classList.add('is-grabbed-objective');
+        showToast('Grabbed — use Up/Down arrows to reorder, Space to drop, Esc to cancel');
+      }
+      return;
+    }
+
+    if (keyboardGrabbedObjectiveId !== objectiveId) return;
+
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      keyboardGrabbedObjectiveId = null;
+      handle.setAttribute('aria-pressed', 'false');
+      itemEl.classList.remove('is-grabbed-objective');
+      showToast('Reorder cancelled');
+      return;
+    }
+
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      event.stopPropagation();
+      const total = (currentState?.objectives || []).length;
+      const toIndex = event.key === 'ArrowUp'
+        ? Math.max(0, fromIndex - 1)
+        : Math.min(total - 1, fromIndex + 1);
+      if (toIndex !== fromIndex) {
+        await reorderObjectives(fromIndex, toIndex);
+        const movedHandle = listEl.querySelector(`[data-objective-id="${objectiveId}"] .objective-drag-handle`);
+        if (movedHandle instanceof HTMLElement) {
+          movedHandle.focus({ preventScroll: true });
+        }
+      }
+    }
+  });
+
+  document.addEventListener('pointermove', (event) => {
+    if (!objDragSession || event.pointerId !== objDragSession.pointerId) return;
+    const dy = event.clientY - objDragSession.startY;
+    objDragSession.itemEl.style.translate = `0px ${Math.round(dy)}px`;
+
+    const drop = computeObjDropTarget(event.clientY, objDragSession.objectiveId);
+    objDragSession.lastInsertIndex = drop.insertIndex;
+    listEl.setAttribute('data-obj-drop', 'true');
+    listEl.style.setProperty('--obj-drop-y', `${Math.round(drop.markerY)}px`);
+  });
+
+  document.addEventListener('pointerup', async (event) => {
+    if (!objDragSession || event.pointerId !== objDragSession.pointerId) return;
+    const { fromIndex, lastInsertIndex } = objDragSession;
+    cleanupObjPointerDrag();
+    if (Number.isInteger(lastInsertIndex) && lastInsertIndex !== fromIndex) {
+      await reorderObjectives(fromIndex, lastInsertIndex);
+      showToast('Daily objectives reordered');
+    }
+  });
+
+  document.addEventListener('pointercancel', (event) => {
+    if (!objDragSession || event.pointerId !== objDragSession.pointerId) return;
+    cleanupObjPointerDrag();
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && objDragSession) {
+      event.preventDefault();
+      cleanupObjPointerDrag();
+      showToast('Reorder cancelled');
     }
   });
 }

@@ -425,25 +425,245 @@
    -------------------------------------------------------------------------- */
 
 .objective-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin: 0;
 }
 
+.objective-list[data-obj-drop="true"]::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  top: var(--obj-drop-y, 0px);
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background-color: var(--drop-marker-color, var(--accent-primary));
+  pointer-events: none;
+  z-index: 4;
+}
+
 .objective-item {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
+  gap: 10px;
   padding: 10px 12px;
   border-radius: var(--radius-md);
   background-color: var(--bg-subtle);
   border: 1px solid transparent;
-  transition: background-color 180ms ease, border-color 180ms ease, opacity 200ms ease;
+  transition: background-color 180ms ease, border-color 180ms ease, opacity 200ms ease, box-shadow 180ms ease;
 }
 
 .objective-item:hover {
   border-color: var(--border-subtle);
+}
+
+.objective-item.is-expanded {
+  border-color: var(--border-subtle);
+  background-color: var(--bg-surface);
+}
+
+.objective-progress-summary {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.objective-item.is-grabbed-objective {
+  position: relative;
+  z-index: 5;
+  border-color: var(--accent-primary);
+  box-shadow: var(--shadow-md, 0 8px 20px rgba(0, 0, 0, 0.14));
+  opacity: 0.94;
+}
+
+.objective-drag-handle {
+  flex-shrink: 0;
+  width: 20px;
+  height: 26px;
+  margin-top: 1px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  opacity: 0.55;
+  touch-action: none;
+  transition: opacity 150ms ease, color 150ms ease, background-color 150ms ease;
+}
+
+.objective-item:hover .objective-drag-handle,
+.objective-drag-handle:focus-visible,
+.objective-drag-handle[aria-pressed="true"] {
+  opacity: 1;
+  color: var(--text-primary);
+}
+
+.objective-drag-handle[aria-pressed="true"] {
+  cursor: grabbing;
+  background-color: var(--accent-primary-soft);
+  color: var(--accent-primary);
+}
+
+.objective-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.objective-progress-track {
+  flex: 1 1 60px;
+  min-width: 48px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.objective-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, var(--accent-primary), var(--accent-calm));
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.objective-progress-slider {
+  width: 74px;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+.objective-pct-wrap,
+.subobjective-pct-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.objective-progress-input,
+.subobjective-pct-input {
+  width: 42px;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-align: right;
+}
+
+.subobjective-pct-input {
+  width: 38px;
+  padding: 1px 3px;
+  font-size: 0.68rem;
+}
+
+.objective-pct-suffix {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.objective-mode-pill {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.objective-mode-pill.is-manual {
+  cursor: pointer;
+  color: var(--accent-primary);
+  border-color: var(--accent-primary-soft);
+}
+
+.objective-mode-pill.is-manual:hover {
+  background-color: var(--accent-primary-soft);
+}
+
+.subobjective-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border-subtle);
+}
+
+.subobjective-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.subobjective-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.subobjective-check {
+  accent-color: var(--accent-calm);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.subobjective-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.subobjective-item.is-completed .subobjective-title {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.btn-remove-xs {
+  width: 18px;
+  height: 18px;
+  font-size: 0.85rem;
+  opacity: 0.7;
+}
+
+.subobjective-add-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subobjective-add-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 0.8rem;
 }
 
 .objective-circle {
