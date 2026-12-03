@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality & Syntax Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate JSON manifests
+        run: |
+          python3 -m json.tool manifest.json > /dev/null
+          python3 -m json.tool pwa-manifest.json > /dev/null
+
+      - name: Check JavaScript & ESM syntax
+        run: |
+          for file in service-worker.js sw-pwa.js js/*.js scripts/*.mjs tests/*.mjs; do
+            echo "Checking $file"
+            node --check "$file"
+          done
+
+      - name: Check Python syntax
+        run: python3 -m py_compile bridge/sync_gateway_obsidian.py bridge/test_bridge.py
+
+      - name: Lint Python bridge with Ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check bridge/ --select E9,F,W6
+
+      - name: Check for merge conflict markers
+        run: |
+          if grep -rnE '^(<<<<<<<|=======|>>>>>>>)' --exclude-dir=.git --exclude-dir=dist --exclude-dir=node_modules .; then
+            echo "Merge conflict markers detected!"
+            exit 1
+          fi
+
+  tests:
+    name: Automated Test Suites
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Gateway verification suite
+        run: node tests/verify_gateway.mjs
+
+      - name: Run v2 feature verification suite
+        run: node tests/verify_v2_features.mjs
+
+      - name: Run Node spec test suites
+        run: node --test tests/*.test.mjs
+
+      - name: Run Python bridge unit tests
+        run: python3 -B -m unittest discover -s bridge -p "test_*.py" -v
+
+  security:
+    name: Security, Leak Audit & Release Build
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run MV3 leak audit & deterministic release build
+        run: node scripts/build-release.mjs
+
+      - name: Verify release checksums
+        run: (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Secret scan with TruffleHog
+        uses: trufflesecurity/trufflehog@main
+        with:
+          extra_args: --only-verified
+
+      - name: Upload release build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-release-dist
+          path: dist/
+          retention-days: 14
