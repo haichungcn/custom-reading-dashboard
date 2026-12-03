@@ -41,6 +41,7 @@ import {
   updateBackgroundSettings,
   updateDigestConfig,
   updateObjectiveProgress,
+  updatePomodoroSettings,
   updatePreferences,
   updateScratchpad,
   updateSubObjectiveProgress,
@@ -255,8 +256,8 @@ describe('Custom Reading Dashboard v2 — Complete Feature Suite', () => {
     targetB = st.objectives.find((o) => o.id === objB.id);
     assert.equal(targetB.progress, 75);
 
-    // Manual override and switch back to auto calculation
-    st = await updateObjectiveProgress(objB.id, 90);
+    // Explicit manual override and switch back to auto calculation
+    st = await updateObjectiveProgress(objB.id, 90, { mode: 'manual' });
     targetB = st.objectives.find((o) => o.id === objB.id);
     assert.equal(targetB.progressMode, 'manual');
     assert.equal(targetB.progress, 90);
@@ -273,6 +274,22 @@ describe('Custom Reading Dashboard v2 — Complete Feature Suite', () => {
     assert.equal(targetB.progress, 100);
     assert.equal(targetB.completed, true);
 
+    // Unticking a 100% auto objective with sub-objectives stays in auto mode and unticks sub-objectives
+    st = await toggleObjective(objB.id);
+    targetB = st.objectives.find((o) => o.id === objB.id);
+    assert.equal(targetB.progressMode, 'auto');
+    assert.equal(targetB.completed, false);
+    assert.equal(targetB.progress, 0);
+    assert.equal(targetB.subObjectives[0].completed, false);
+
+    // Removing the final sub-objective in auto mode resets progress to 0
+    await toggleSubObjective(objB.id, sub1.id);
+    st = await removeSubObjective(objB.id, sub1.id);
+    targetB = st.objectives.find((o) => o.id === objB.id);
+    assert.equal(targetB.subObjectives.length, 0);
+    assert.equal(targetB.progress, 0);
+    assert.equal(targetB.completed, false);
+
     // Promote a tactical TODO to Daily Objectives and remove it from TODO list
     const todo = await addTodo({
       text: 'Finalize architecture RFC',
@@ -288,5 +305,47 @@ describe('Custom Reading Dashboard v2 — Complete Feature Suite', () => {
     assert.equal(st.todos.find((t) => t.id === todo.id), undefined);
     assert.ok(st.tombstones[todo.id]);
     assert.ok(st.objectives.find((o) => o.id === promoted.id));
+  });
+
+  it('persists configurable UI filters, mobile tab, and Pomodoro state across new tabs', async () => {
+    resetMemoryStoreForTests();
+    await loadState();
+
+    await updatePreferences({
+      bookmarkFilter: 'ai',
+      rssSourceFilter: 'rss_antigravity',
+      mobileTab: 'queue',
+      widgetStoreFilter: 'wellness'
+    });
+
+    const targetEndAt = new Date(Date.now() + 50 * 60 * 1000).toISOString();
+    await updatePomodoroSettings({
+      activeMode: 'focus',
+      activeMins: 50,
+      remainingSec: 3000,
+      running: true,
+      targetEndAt
+    });
+
+    const reloaded = await loadState();
+    assert.equal(reloaded.wellness.bookmarkFilter, 'ai');
+    assert.equal(reloaded.wellness.rssSourceFilter, 'rss_antigravity');
+    assert.equal(reloaded.wellness.mobileTab, 'queue');
+    assert.equal(reloaded.wellness.widgetStoreFilter, 'wellness');
+    assert.equal(reloaded.widgets.pomodoro.activeMode, 'focus');
+    assert.equal(reloaded.widgets.pomodoro.activeMins, 50);
+    assert.equal(reloaded.widgets.pomodoro.remainingSec, 3000);
+    assert.equal(reloaded.widgets.pomodoro.running, true);
+    assert.equal(reloaded.widgets.pomodoro.targetEndAt, targetEndAt);
+
+    // Pausing clears targetEndAt while preserving remainingSec
+    await updatePomodoroSettings({
+      running: false,
+      remainingSec: 1800
+    });
+    const paused = await loadState();
+    assert.equal(paused.widgets.pomodoro.running, false);
+    assert.equal(paused.widgets.pomodoro.targetEndAt, null);
+    assert.equal(paused.widgets.pomodoro.remainingSec, 1800);
   });
 });

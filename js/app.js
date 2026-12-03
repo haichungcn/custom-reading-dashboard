@@ -288,8 +288,9 @@ async function registerPwaServiceWorker() {
 /**
  * Switch the active mobile PWA bottom tab section.
  * @param {'focus' | 'digest' | 'queue' | 'feed'} tabName
+ * @param {boolean} [persist=false]
  */
-function setActiveMobileTab(tabName) {
+function setActiveMobileTab(tabName, persist = false) {
   const valid = new Set(['focus', 'digest', 'queue', 'feed']);
   activeMobileTab = valid.has(tabName) ? tabName : 'focus';
   document.documentElement.setAttribute('data-active-tab', activeMobileTab);
@@ -302,6 +303,9 @@ function setActiveMobileTab(tabName) {
     const isActive = btn.getAttribute('data-tab') === activeMobileTab;
     btn.classList.toggle('is-active', isActive);
     btn.setAttribute('aria-pressed', String(isActive));
+  }
+  if (persist) {
+    void updatePreferences({ mobileTab: activeMobileTab });
   }
 }
 
@@ -601,7 +605,7 @@ function renderObjectives(state) {
       });
       slider.addEventListener('change', async (event) => {
         event.stopPropagation();
-        await updateObjectiveProgress(obj.id, Number(slider.value));
+        await updateObjectiveProgress(obj.id, Number(slider.value), hasSubs ? { mode: 'manual' } : {});
       });
 
       const commitPctInput = async () => {
@@ -610,7 +614,7 @@ function renderObjectives(state) {
           pctInput.value = String(progress);
           return;
         }
-        await updateObjectiveProgress(obj.id, val);
+        await updateObjectiveProgress(obj.id, val, hasSubs ? { mode: 'manual' } : {});
       };
       pctInput.addEventListener('change', async (event) => {
         event.stopPropagation();
@@ -1167,6 +1171,7 @@ function renderBookmarks(state) {
     btn.addEventListener('click', () => {
       activeBookmarkFilter = entry.key;
       renderBookmarks(getStateSnapshot());
+      void updatePreferences({ bookmarkFilter: entry.key });
     });
     pillsFrag.appendChild(btn);
   }
@@ -1349,6 +1354,7 @@ function renderDiscoveryStream(state) {
     btn.addEventListener('click', () => {
       activeRssSourceId = tab.id;
       renderDiscoveryStream(getStateSnapshot());
+      void updatePreferences({ rssSourceFilter: tab.id });
     });
     tabsFrag.appendChild(btn);
   }
@@ -2522,6 +2528,7 @@ function renderWidgetStoreModal(state) {
     btn.addEventListener('click', () => {
       activeWidgetStoreFilter = tab.id;
       renderWidgetStoreModal(currentState || getStateSnapshot());
+      void updatePreferences({ widgetStoreFilter: tab.id });
     });
     tabsFrag.appendChild(btn);
   }
@@ -2778,14 +2785,108 @@ function formatPomoClock(totalSec) {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function renderPomodoroWidget(state) {
-  const badge = byId('pomo-sessions-badge');
+function stopPomodoroInterval() {
+  if (pomoIntervalId !== null) {
+    window.clearInterval(pomoIntervalId);
+    pomoIntervalId = null;
+  }
+}
+
+async function completePomodoroSession() {
+  stopPomodoroInterval();
+  pomoRunning = false;
+  pomoRemainingSec = pomoDurationSec;
+
+  const latest = await loadState();
+  const persistedPomo = latest.widgets?.pomodoro;
+  if (!persistedPomo?.running) {
+    renderPomodoroWidget(latest);
+    return;
+  }
+
+  const activeMins = persistedPomo.activeMins || Math.round(pomoDurationSec / 60) || 25;
+  if (pomoMode === 'focus') {
+    const prev = persistedPomo.completedSessions || 0;
+    await updatePomodoroSettings({
+      completedSessions: prev + 1,
+      running: false,
+      targetEndAt: null,
+      remainingSec: activeMins * 60
+    });
+    showToast('Sprint complete! Take a 5m mindful stretch break');
+  } else {
+    await updatePomodoroSettings({
+      running: false,
+      targetEndAt: null,
+      remainingSec: activeMins * 60
+    });
+    await recordBreakTaken();
+    showToast('Recharge break complete — logged to today\'s breaks');
+  }
+}
+
+function startPomodoroTicker() {
+  stopPomodoroInterval();
+  pomoIntervalId = window.setInterval(() => {
+    const targetEndAt = currentState?.widgets?.pomodoro?.targetEndAt;
+    if (targetEndAt) {
+      const targetMs = Date.parse(targetEndAt);
+      if (!Number.isNaN(targetMs)) {
+        pomoRemainingSec = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      } else {
+        pomoRemainingSec = Math.max(0, pomoRemainingSec - 1);
+      }
+    } else {
+      pomoRemainingSec = Math.max(0, pomoRemainingSec - 1);
+    }
+    renderPomodoroDisplay();
+    if (pomoRemainingSec <= 0) {
+      void completePomodoroSession();
+    }
+  }, 1000);
+}
+
+function syncPomodoroFromState(state) {
+  const pomo = state?.widgets?.pomodoro;
+  if (!pomo) return;
+
+  const nextMode = pomo.activeMode === 'break' ? 'break' : 'focus';
+  const nextMins = Number.isFinite(Number(pomo.activeMins)) && Number(pomo.activeMins) >= 1
+    ? Number(pomo.activeMins)
+    : (nextMode === 'break' ? (pomo.breakMins || 5) : (pomo.workMins || 25));
+  pomoMode = nextMode;
+  pomoDurationSec = nextMins * 60;
+
+  if (pomo.running && pomo.targetEndAt) {
+    const targetMs = Date.parse(pomo.targetEndAt);
+    if (!Number.isNaN(targetMs)) {
+      const left = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      pomoRunning = true;
+      pomoRemainingSec = left;
+      if (left <= 0) {
+        void completePomodoroSession();
+        return;
+      }
+      if (pomoIntervalId === null) {
+        startPomodoroTicker();
+      }
+      return;
+    }
+  }
+
+  pomoRunning = false;
+  stopPomodoroInterval();
+  pomoRemainingSec = Number.isFinite(Number(pomo.remainingSec))
+    ? Math.max(0, Number(pomo.remainingSec))
+    : pomoDurationSec;
+}
+
+function renderPomodoroDisplay() {
   const readout = byId('pomo-clock-readout');
   const phaseLabel = byId('pomo-phase-label');
   const startBtn = byId('pomo-start-btn');
+  const presetEl = byId('pomo-preset-pills');
 
-  const sessions = state.widgets?.pomodoro?.completedSessions || 0;
-  if (badge) badge.textContent = `${sessions} sprint${sessions === 1 ? '' : 's'}`;
   if (readout) readout.textContent = formatPomoClock(pomoRemainingSec);
   if (phaseLabel) {
     if (pomoRunning) {
@@ -2797,6 +2898,22 @@ function renderPomodoroWidget(state) {
   if (startBtn) {
     startBtn.textContent = pomoRunning ? '⏸ Pause' : '▶ Start';
   }
+  if (presetEl) {
+    const activeMins = Math.round(pomoDurationSec / 60);
+    for (const pill of presetEl.querySelectorAll('[data-pomo-mins]')) {
+      const pillMins = Number(pill.getAttribute('data-pomo-mins'));
+      const pillMode = pill.getAttribute('data-pomo-mode') === 'break' ? 'break' : 'focus';
+      pill.classList.toggle('is-active', pillMins === activeMins && pillMode === pomoMode);
+    }
+  }
+}
+
+function renderPomodoroWidget(state) {
+  syncPomodoroFromState(state);
+  const badge = byId('pomo-sessions-badge');
+  const sessions = state.widgets?.pomodoro?.completedSessions || 0;
+  if (badge) badge.textContent = `${sessions} sprint${sessions === 1 ? '' : 's'}`;
+  renderPomodoroDisplay();
 }
 
 function renderWorldClockWidget(state) {
@@ -3039,6 +3156,10 @@ function renderTelemetryWidget(state) {
  */
 function renderApp(state) {
   currentState = state;
+  activeBookmarkFilter = state.wellness?.bookmarkFilter || 'all';
+  activeRssSourceId = state.wellness?.rssSourceFilter || 'all';
+  activeWidgetStoreFilter = state.wellness?.widgetStoreFilter || 'all';
+  setActiveMobileTab(state.wellness?.mobileTab || 'focus', false);
   applyLayoutZones(state);
   renderHeaderAndMood(state);
   renderObjectives(state);
@@ -3725,7 +3846,7 @@ function bindEvents() {
   for (const btn of mobileTabButtons) {
     btn.addEventListener('click', () => {
       const targetTab = btn.getAttribute('data-tab') || 'focus';
-      setActiveMobileTab(targetTab);
+      setActiveMobileTab(targetTab, true);
     });
   }
 
@@ -3973,61 +4094,55 @@ function bindEvents() {
     pomoMode = btn.getAttribute('data-pomo-mode') === 'break' ? 'break' : 'focus';
     pomoDurationSec = mins * 60;
     pomoRemainingSec = pomoDurationSec;
-    if (pomoIntervalId !== null) {
-      window.clearInterval(pomoIntervalId);
-      pomoIntervalId = null;
-    }
+    stopPomodoroInterval();
     pomoRunning = false;
-    for (const pill of pomoPresetEl.querySelectorAll('.filter-pill')) {
-      pill.classList.toggle('is-active', pill === btn);
-    }
-    renderPomodoroWidget(currentState || getStateSnapshot());
+    renderPomodoroDisplay();
+    void updatePomodoroSettings({
+      activeMode: pomoMode,
+      activeMins: mins,
+      remainingSec: pomoDurationSec,
+      running: false,
+      targetEndAt: null
+    });
   });
 
   byId('pomo-start-btn')?.addEventListener('click', () => {
     if (pomoRunning) {
       pomoRunning = false;
-      if (pomoIntervalId !== null) {
-        window.clearInterval(pomoIntervalId);
-        pomoIntervalId = null;
-      }
-      renderPomodoroWidget(currentState || getStateSnapshot());
+      stopPomodoroInterval();
+      renderPomodoroDisplay();
+      void updatePomodoroSettings({
+        running: false,
+        targetEndAt: null,
+        remainingSec: pomoRemainingSec
+      });
       return;
     }
 
     pomoRunning = true;
-    renderPomodoroWidget(currentState || getStateSnapshot());
-    pomoIntervalId = window.setInterval(async () => {
-      pomoRemainingSec = Math.max(0, pomoRemainingSec - 1);
-      renderPomodoroWidget(currentState || getStateSnapshot());
-      if (pomoRemainingSec <= 0) {
-        pomoRunning = false;
-        if (pomoIntervalId !== null) {
-          window.clearInterval(pomoIntervalId);
-          pomoIntervalId = null;
-        }
-        if (pomoMode === 'focus') {
-          const prev = currentState?.widgets?.pomodoro?.completedSessions || 0;
-          await updatePomodoroSettings({ completedSessions: prev + 1 });
-          showToast('Sprint complete! Take a 5m mindful stretch break');
-        } else {
-          await recordBreakTaken();
-          showToast('Recharge break complete — logged to today\'s breaks');
-        }
-        pomoRemainingSec = pomoDurationSec;
-        renderPomodoroWidget(currentState || getStateSnapshot());
-      }
-    }, 1000);
+    const activeMins = Math.round(pomoDurationSec / 60) || 25;
+    const targetEndAt = new Date(Date.now() + pomoRemainingSec * 1000).toISOString();
+    renderPomodoroDisplay();
+    startPomodoroTicker();
+    void updatePomodoroSettings({
+      activeMode: pomoMode,
+      activeMins,
+      remainingSec: pomoRemainingSec,
+      running: true,
+      targetEndAt
+    });
   });
 
   byId('pomo-reset-btn')?.addEventListener('click', () => {
     pomoRunning = false;
-    if (pomoIntervalId !== null) {
-      window.clearInterval(pomoIntervalId);
-      pomoIntervalId = null;
-    }
+    stopPomodoroInterval();
     pomoRemainingSec = pomoDurationSec;
-    renderPomodoroWidget(currentState || getStateSnapshot());
+    renderPomodoroDisplay();
+    void updatePomodoroSettings({
+      running: false,
+      targetEndAt: null,
+      remainingSec: pomoDurationSec
+    });
   });
 
   // World Clocks Widget Controls

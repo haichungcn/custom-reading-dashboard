@@ -321,7 +321,7 @@ function renderObjectives(state) {
         event.stopPropagation();
         const val = Number(pctInput.value);
         if (Number.isFinite(val)) {
-          await updateObjectiveProgress(obj.id, val);
+          await updateObjectiveProgress(obj.id, val, hasSubs ? { mode: 'manual' } : {});
         }
       });
       const pctSuffix = document.createElement('span');

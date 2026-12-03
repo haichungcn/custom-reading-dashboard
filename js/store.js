@@ -749,6 +749,10 @@ export function createDefaultState(now = new Date()) {
       rssCollapsed: false,
       slackExpanded: false,
       slackPanelCollapsed: false,
+      bookmarkFilter: 'all',
+      rssSourceFilter: 'all',
+      mobileTab: 'focus',
+      widgetStoreFilter: 'all',
       breaksToday: 0,
       lastBreakAt: null,
       promptIndex: 0,
@@ -766,6 +770,11 @@ export function createDefaultState(now = new Date()) {
       pomodoro: {
         workMins: 25,
         breakMins: 5,
+        activeMode: 'focus',
+        activeMins: 25,
+        remainingSec: 25 * 60,
+        running: false,
+        targetEndAt: null,
         completedSessions: 0,
         updatedAt: SEED_TIMESTAMP
       },
@@ -878,6 +887,26 @@ export function computeObjectiveProgress(objective) {
 }
 
 /**
+ * Keep an objective's `progress`, `completed`, and `progressMode` mutually consistent.
+ * @param {any} target
+ * @returns {any}
+ */
+function reconcileObjectiveState(target) {
+  const subs = Array.isArray(target.subObjectives) ? target.subObjectives : [];
+  const mode = target.progressMode === 'manual' ? 'manual' : 'auto';
+  target.progressMode = mode;
+
+  if (subs.length > 0 && mode === 'auto') {
+    target.progress = computeObjectiveProgress({ subObjectives: subs, progressMode: 'auto' });
+    target.completed = target.progress >= 100;
+  } else {
+    target.progress = clampProgress(target.progress);
+    target.completed = target.progress >= 100;
+  }
+  return target;
+}
+
+/**
  * Normalize an arbitrary raw object into a valid GatewayState v1.
  * Sanitizes URLs and fills missing fields cleanly without mutating the input.
  * @param {any} raw
@@ -906,16 +935,11 @@ function normalizeState(raw) {
       ? item.subObjectives.map(normalizeSubObjective).filter(Boolean)
       : [];
     const progressMode = item.progressMode === 'manual' ? 'manual' : 'auto';
-    const completed = Boolean(item.completed);
-    let progress = 0;
-    if (completed) {
-      progress = 100;
-    } else if (subObjectives.length > 0 && progressMode !== 'manual') {
-      progress = computeObjectiveProgress({ subObjectives, progressMode });
-    } else if (item.progress !== undefined && item.progress !== null && Number.isFinite(Number(item.progress))) {
-      progress = clampProgress(item.progress);
-    }
-    return {
+    const hasNumericProgress = item.progress !== undefined && item.progress !== null && Number.isFinite(Number(item.progress));
+    const initialProgress = hasNumericProgress
+      ? clampProgress(item.progress)
+      : (item.completed ? 100 : 0);
+    const normalized = reconcileObjectiveState({
       id: item.id,
       title,
       url,
@@ -923,13 +947,14 @@ function normalizeState(raw) {
       context,
       keyPoints,
       sources,
-      completed,
-      progress,
+      completed: Boolean(item.completed),
+      progress: initialProgress,
       progressMode,
       subObjectives,
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : nowIso,
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : (typeof item.createdAt === 'string' ? item.createdAt : nowIso)
-    };
+    });
+    return normalized;
   };
 
   const normalizeTodo = (item) => {
@@ -1084,6 +1109,8 @@ function normalizeState(raw) {
 
   const validMoods = new Set(['auto', 'morning', 'deep-work', 'evening']);
   const validSchemes = new Set(['auto', 'light', 'dark']);
+  const validMobileTabs = new Set(['focus', 'digest', 'queue', 'feed']);
+  const validWidgetStoreFilters = new Set(['all', 'active', 'available', 'core', 'utility', 'wellness']);
   const validSyncStatuses = new Set(['local-only', 'synced', 'syncing', 'error']);
 
   const rawWellness = raw.wellness && typeof raw.wellness === 'object' ? raw.wellness : {};
@@ -1165,6 +1192,16 @@ function normalizeState(raw) {
       rssCollapsed: Boolean(rawWellness.rssCollapsed),
       slackExpanded: Boolean(rawWellness.slackExpanded),
       slackPanelCollapsed: Boolean(rawWellness.slackPanelCollapsed),
+      bookmarkFilter: typeof rawWellness.bookmarkFilter === 'string' && rawWellness.bookmarkFilter.trim()
+        ? rawWellness.bookmarkFilter.trim()
+        : 'all',
+      rssSourceFilter: typeof rawWellness.rssSourceFilter === 'string' && rawWellness.rssSourceFilter.trim()
+        ? rawWellness.rssSourceFilter.trim()
+        : 'all',
+      mobileTab: validMobileTabs.has(rawWellness.mobileTab) ? rawWellness.mobileTab : 'focus',
+      widgetStoreFilter: validWidgetStoreFilters.has(rawWellness.widgetStoreFilter)
+        ? rawWellness.widgetStoreFilter
+        : 'all',
       breaksToday: Number.isFinite(rawWellness.breaksToday) && rawWellness.breaksToday >= 0
         ? Math.floor(rawWellness.breaksToday)
         : 0,
@@ -1315,13 +1352,31 @@ function normalizeWidgetsBlock(rawWidgets, defaultWidgets, nowIso) {
   };
 
   const rawPomo = rw.pomodoro && typeof rw.pomodoro === 'object' ? rw.pomodoro : {};
+  const pomoWorkMins = Number.isFinite(Number(rawPomo.workMins)) && Number(rawPomo.workMins) >= 1
+    ? Math.min(120, Math.round(Number(rawPomo.workMins)))
+    : defaultWidgets.pomodoro.workMins;
+  const pomoBreakMins = Number.isFinite(Number(rawPomo.breakMins)) && Number(rawPomo.breakMins) >= 1
+    ? Math.min(60, Math.round(Number(rawPomo.breakMins)))
+    : defaultWidgets.pomodoro.breakMins;
+  const pomoActiveMode = rawPomo.activeMode === 'break' ? 'break' : 'focus';
+  const pomoActiveMins = Number.isFinite(Number(rawPomo.activeMins)) && Number(rawPomo.activeMins) >= 1
+    ? Math.min(120, Math.round(Number(rawPomo.activeMins)))
+    : (pomoActiveMode === 'break' ? pomoBreakMins : pomoWorkMins);
+  const pomoRemainingSec = Number.isFinite(Number(rawPomo.remainingSec)) && Number(rawPomo.remainingSec) >= 0
+    ? Math.min(7200, Math.floor(Number(rawPomo.remainingSec)))
+    : pomoActiveMins * 60;
+  const pomoTargetEndAt = typeof rawPomo.targetEndAt === 'string' && !Number.isNaN(Date.parse(rawPomo.targetEndAt))
+    ? rawPomo.targetEndAt
+    : null;
+  const pomoRunning = Boolean(rawPomo.running && pomoTargetEndAt);
   const pomodoro = {
-    workMins: Number.isFinite(Number(rawPomo.workMins)) && Number(rawPomo.workMins) >= 1
-      ? Math.min(120, Math.round(Number(rawPomo.workMins)))
-      : defaultWidgets.pomodoro.workMins,
-    breakMins: Number.isFinite(Number(rawPomo.breakMins)) && Number(rawPomo.breakMins) >= 1
-      ? Math.min(60, Math.round(Number(rawPomo.breakMins)))
-      : defaultWidgets.pomodoro.breakMins,
+    workMins: pomoWorkMins,
+    breakMins: pomoBreakMins,
+    activeMode: pomoActiveMode,
+    activeMins: pomoActiveMins,
+    remainingSec: pomoRemainingSec,
+    running: pomoRunning,
+    targetEndAt: pomoRunning ? pomoTargetEndAt : null,
     completedSessions: Number.isFinite(Number(rawPomo.completedSessions)) && Number(rawPomo.completedSessions) >= 0
       ? Math.floor(Number(rawPomo.completedSessions))
       : 0,
@@ -2143,20 +2198,15 @@ export async function toggleObjective(id) {
     if (!target) return state;
 
     const nextCompleted = !target.completed;
-    target.completed = nextCompleted;
-    if (nextCompleted) {
-      target.progress = 100;
-    } else if (Array.isArray(target.subObjectives) && target.subObjectives.length > 0 && target.progressMode !== 'manual') {
-      const recalculated = computeObjectiveProgress({ ...target, completed: false });
-      if (recalculated >= 100) {
-        target.progressMode = 'manual';
-        target.progress = 0;
-      } else {
-        target.progress = recalculated;
+    if (Array.isArray(target.subObjectives) && target.subObjectives.length > 0 && target.progressMode !== 'manual') {
+      for (const sub of target.subObjectives) {
+        sub.completed = nextCompleted;
+        sub.progress = nextCompleted ? 100 : 0;
       }
     } else {
-      target.progress = 0;
+      target.progress = nextCompleted ? 100 : 0;
     }
+    reconcileObjectiveState(target);
     target.updatedAt = nowIso;
     return await saveState(state);
   });
@@ -2228,12 +2278,11 @@ export async function updateObjectiveProgress(id, progress, options = {}) {
     const target = state.objectives.find((item) => item.id === id);
     if (!target) return state;
 
-    const nextProgress = clampProgress(progress);
-    if (Array.isArray(target.subObjectives) && target.subObjectives.length > 0 && options.mode !== 'auto') {
-      target.progressMode = 'manual';
+    if (options.mode === 'auto' || options.mode === 'manual') {
+      target.progressMode = options.mode;
     }
-    target.progress = nextProgress;
-    target.completed = nextProgress >= 100;
+    target.progress = clampProgress(progress);
+    reconcileObjectiveState(target);
     target.updatedAt = new Date().toISOString();
     return await saveState(state);
   });
@@ -2387,10 +2436,10 @@ export async function removeSubObjective(objectiveId, subId) {
     if (nextSubs.length === target.subObjectives.length) return state;
     target.subObjectives = nextSubs;
 
-    if (target.subObjectives.length > 0 && target.progressMode !== 'manual') {
-      target.progress = computeObjectiveProgress(target);
-      target.completed = target.progress >= 100;
+    if (target.subObjectives.length === 0 && target.progressMode !== 'manual') {
+      target.progress = 0;
     }
+    reconcileObjectiveState(target);
     target.updatedAt = new Date().toISOString();
     return await saveState(state);
   });
@@ -3095,6 +3144,8 @@ export async function updatePreferences(patch) {
 
     const validMoods = new Set(['auto', 'morning', 'deep-work', 'evening']);
     const validSchemes = new Set(['auto', 'light', 'dark']);
+    const validMobileTabs = new Set(['focus', 'digest', 'queue', 'feed']);
+    const validWidgetStoreFilters = new Set(['all', 'active', 'available', 'core', 'utility', 'wellness']);
 
     if (validMoods.has(patch.moodOverride)) state.wellness.moodOverride = patch.moodOverride;
     if (validSchemes.has(patch.colorScheme)) state.wellness.colorScheme = patch.colorScheme;
@@ -3102,6 +3153,16 @@ export async function updatePreferences(patch) {
     if (typeof patch.rssCollapsed === 'boolean') state.wellness.rssCollapsed = patch.rssCollapsed;
     if (typeof patch.slackExpanded === 'boolean') state.wellness.slackExpanded = patch.slackExpanded;
     if (typeof patch.slackPanelCollapsed === 'boolean') state.wellness.slackPanelCollapsed = patch.slackPanelCollapsed;
+    if (typeof patch.bookmarkFilter === 'string' && patch.bookmarkFilter.trim()) {
+      state.wellness.bookmarkFilter = patch.bookmarkFilter.trim();
+    }
+    if (typeof patch.rssSourceFilter === 'string' && patch.rssSourceFilter.trim()) {
+      state.wellness.rssSourceFilter = patch.rssSourceFilter.trim();
+    }
+    if (validMobileTabs.has(patch.mobileTab)) state.wellness.mobileTab = patch.mobileTab;
+    if (validWidgetStoreFilters.has(patch.widgetStoreFilter)) {
+      state.wellness.widgetStoreFilter = patch.widgetStoreFilter;
+    }
     if (Number.isFinite(patch.breaksToday) && patch.breaksToday >= 0) {
       state.wellness.breaksToday = Math.floor(patch.breaksToday);
     }
@@ -4050,6 +4111,26 @@ export async function updatePomodoroSettings(patch) {
     }
     if (Number.isFinite(Number(patch.breakMins)) && Number(patch.breakMins) >= 1) {
       p.breakMins = Math.min(60, Math.round(Number(patch.breakMins)));
+    }
+    if (patch.activeMode === 'focus' || patch.activeMode === 'break') {
+      p.activeMode = patch.activeMode;
+    }
+    if (Number.isFinite(Number(patch.activeMins)) && Number(patch.activeMins) >= 1) {
+      p.activeMins = Math.min(120, Math.round(Number(patch.activeMins)));
+    }
+    if (Number.isFinite(Number(patch.remainingSec)) && Number(patch.remainingSec) >= 0) {
+      p.remainingSec = Math.min(7200, Math.floor(Number(patch.remainingSec)));
+    }
+    if (typeof patch.running === 'boolean') {
+      p.running = patch.running;
+    }
+    if (patch.targetEndAt === null) {
+      p.targetEndAt = null;
+    } else if (typeof patch.targetEndAt === 'string' && !Number.isNaN(Date.parse(patch.targetEndAt))) {
+      p.targetEndAt = patch.targetEndAt;
+    }
+    if (!p.running) {
+      p.targetEndAt = null;
     }
     if (Number.isFinite(Number(patch.completedSessions)) && Number(patch.completedSessions) >= 0) {
       p.completedSessions = Math.floor(Number(patch.completedSessions));
