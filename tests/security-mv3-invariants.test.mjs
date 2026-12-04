@@ -41,7 +41,7 @@ describe('Security, MV3, CSP & Architecture Invariants', () => {
 
       for (const [htmlFile, expectedSrc] of Object.entries(expectedScripts)) {
         const html = await readRepoFile(htmlFile);
-        const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+        const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\b[^>]*>/gi)];
         assert.ok(scriptTags.length >= 1, `${htmlFile} must declare at least one <script> tag`);
 
         const srcs = [];
